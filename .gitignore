@@ -1,0 +1,8 @@
+configs/config.json
+screenshots/
+*.zip
+*.log
+__pycache__/
+*.pyc
+.venv*/
+.env

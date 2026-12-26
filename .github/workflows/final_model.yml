@@ -1,0 +1,139 @@
+name: 图书馆座位预约
+on:
+  schedule:
+    # 北京时间 05:20 启动，脚本等待至 06:25 登录
+    - cron: '20 21 * * *'
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: 仅检查配置和登录页，不提交预约
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  check:
+    if: inputs.check_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check scripts and configuration
+        env:
+          SEAT_CONFIG_JSON: ${{ secrets.SEAT_CONFIG_JSON }}
+        run: |
+          python generate_script.py
+          git diff --exit-code --quiet
+          python -m py_compile *.py
+          python script1.py --check-config
+          python script2.py --check-config
+      - name: Check public login page without signing in
+        run: |
+          pip install -q selenium
+          python - <<'PY'
+          from selenium import webdriver
+          from seat_browser import LOGIN_URL, report_login_page, wait_login_fields
+          options = webdriver.ChromeOptions()
+          options.add_argument('--headless=new')
+          options.add_argument('--lang=zh-CN')
+          with webdriver.Chrome(options=options) as browser:
+              browser.set_page_load_timeout(30)
+              try:
+                  browser.get(LOGIN_URL)
+                  wait_login_fields(browser)
+                  print('登录表单已就绪，未填写账号或提交表单')
+              except Exception:
+                  report_login_page(browser, 1)
+                  raise
+          PY
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: login-check
+          path: screenshots/*.png
+          retention-days: 3
+  run-script:
+    if: ${{ !inputs.check_only }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        script: [script1.py, script2.py]
+      fail-fast: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Google Chrome
+        uses: browser-actions/setup-chrome@v1
+
+      - name: Install ChromeDriver
+        uses: nanasess/setup-chromedriver@v2
+
+      - name: Install fonts and Xvfb
+        run: |
+          sudo apt-get install -y \
+            fonts-noto-cjk \
+            fonts-noto-color-emoji \
+            xvfb \
+            x11-utils
+
+      - name: Start Xvfb
+        run: |
+          Xvfb :99 -screen 0 1920x1080x24 &
+          sleep 2
+          echo "DISPLAY=:99" >> $GITHUB_ENV
+
+      - name: Run ${{ matrix.script }} and save full log
+        shell: bash
+        env:
+          DISPLAY: :99
+          SEAT_CONFIG_JSON: ${{ secrets.SEAT_CONFIG_JSON }}
+          MAIL_ENABLED: ${{ secrets.EMAIL_USERNAME != '' && secrets.EMAIL_PASSWORD != '' && secrets.EMAIL_TO != '' }}
+        run: |
+          echo "MAIL_ENABLED=$MAIL_ENABLED" >> "$GITHUB_ENV"
+          mkdir -p screenshots
+          timeout 90m python -u ${{ matrix.script }} 2>&1 | tee output.log
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('screenshots/*.png') != '' }}
+        with:
+          name: screenshots-${{ matrix.script }}
+          path: screenshots/*.png
+          retention-days: 3
+
+      - name: Encode log for email (skip first 5 startup lines)
+        if: ${{ !cancelled() && env.MAIL_ENABLED == 'true' && hashFiles('output.log') != '' }}
+        id: encode_log
+        run: |
+          delimiter=$(uuidgen)
+          echo "LOG_FULL<<$delimiter" >> "$GITHUB_ENV"
+          tail -n +6 output.log >> "$GITHUB_ENV"
+          printf '\n%s\n' "$delimiter" >> "$GITHUB_ENV"
+
+      - name: Send email with full log content
+        if: ${{ !cancelled() && steps.encode_log.outcome == 'success' }}
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.qq.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.EMAIL_USERNAME }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: "座位自动预约日志 - $(date +'%Y-%m-%d') - ${{ matrix.script }}"
+          to: ${{ secrets.EMAIL_TO }}
+          from: ${{ secrets.EMAIL_USERNAME }}
+          body: ${{ env.LOG_FULL }}
+          attachments: |
+            screenshots/screenshot_*.png
+            screenshots/captcha_click_*.png
